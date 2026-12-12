@@ -52,6 +52,7 @@ jobs:
           CONFIG_PACKAGE_e2fsprogs=y
           CONFIG_PACKAGE_fdisk=y
           CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_openssh-server=y
           EOF
           make defconfig
           grep 'CONFIG_TARGET_mvebu_cortexa9_DEVICE' .config
@@ -68,62 +69,21 @@ jobs:
           p = dts[0]
           s = open(p).read()
 
-          # ==========================================
           # 1) 修改 model 名称
-          # ==========================================
           s = re.sub(r'model\s*=\s*".*?";', 'model = "Mythware Classroom Cloud CC-001";', s, count=1)
 
-          # ==========================================
           # 2) 删除官方默认分区节点，插入极域分区
-          # ==========================================
           s = re.sub(r'\n[ \t]*(?:mtd\d+|partition)@[0-9a-fA-F]+[ \t]*\{[^{}]*\};', '', s)
-
           NEW = '''
-          			partition@0 {
-          				label = "u-boot";
-          				reg = <0x00000000 0x00800000>;
-          				read-only;
-          			};
-
-          			partition@800000 {
-          				label = "env";
-          				reg = <0x00800000 0x00080000>;
-          			};
-
-          			partition@880000 {
-          				label = "s_env";
-          				reg = <0x00880000 0x00080000>;
-          			};
-
-          			partition@900000 {
-          				label = "devinfo";
-          				reg = <0x00900000 0x00100000>;
-          			};
-
-          			partition@a00000 {
-          				label = "kernel1";
-          				reg = <0x00a00000 0x1ef00000>;
-          			};
-
-          			partition@1200000 {
-          				label = "pri_rootfs";
-          				reg = <0x01200000 0x1e700000>;
-          			};
-
-          			partition@1f900000 {
-          				label = "kernel2";
-          				reg = <0x1f900000 0x1ef00000>;
-          			};
-
-          			partition@20100000 {
-          				label = "alt_rootfs";
-          				reg = <0x20100000 0x1e700000>;
-          			};
-
-          			partition@3e800000 {
-          				label = "syscfg";
-          				reg = <0x3e800000 0x01800000>;
-          			};
+          			partition@0 { label = "u-boot"; reg = <0x00000000 0x00800000>; read-only; };
+          			partition@800000 { label = "env"; reg = <0x00800000 0x00080000>; };
+          			partition@880000 { label = "s_env"; reg = <0x00880000 0x00080000>; };
+          			partition@900000 { label = "devinfo"; reg = <0x00900000 0x00100000>; };
+          			partition@a00000 { label = "kernel1"; reg = <0x00a00000 0x1ef00000>; };
+          			partition@1200000 { label = "pri_rootfs"; reg = <0x01200000 0x1e700000>; };
+          			partition@1f900000 { label = "kernel2"; reg = <0x1f900000 0x1ef00000>; };
+          			partition@20100000 { label = "alt_rootfs"; reg = <0x20100000 0x1e700000>; };
+          			partition@3e800000 { label = "syscfg"; reg = <0x3e800000 0x01800000>; };
           '''
 
           def insert_before_closing(src, start_idx):
@@ -132,31 +92,21 @@ jobs:
                   if src[j] == '{': depth += 1
                   elif src[j] == '}':
                       depth -= 1
-                      if depth == 0:
-                          return j
+                      if depth == 0: return j
               raise RuntimeError('no closing brace')
 
           pm = re.search(r'partitions[ \t]*\{', s)
-          if pm:
-              i = s.index('{', pm.start())
+          if pm: i = s.index('{', pm.start())
           else:
               nm = re.search(r'&nfc[ \t]*\{', s)
-              assert nm, 'nfc node not found'
               i = s.index('{', nm.start())
           pos = insert_before_closing(s, i)
           s = s[:pos] + '\n' + NEW + s[pos:]
 
-          # ==========================================
           # 3) 修复网口 PHY 地址和 MAC 绑定
-          # ==========================================
-          # 在 mdio 节点尾部强制添加 phy4 和 phy6 的定义
           phy_nodes = '''
-          			phy4: ethernet-phy@4 {
-          				reg = <4>;
-          			};
-          			phy6: ethernet-phy@6 {
-          				reg = <6>;
-          			};
+          			phy4: ethernet-phy@4 { reg = <4>; };
+          			phy6: ethernet-phy@6 { reg = <6>; };
           '''
           mdio_match = re.search(r'(mdio[^\{]*\{)', s)
           if mdio_match:
@@ -164,36 +114,22 @@ jobs:
               mdio_end = insert_before_closing(s, mdio_idx)
               s = s[:mdio_end] + phy_nodes + s[mdio_end:]
 
-          # 修改 eth0 (f1070000) 绑定 phy4 和 MAC
           def patch_eth(src, node_addr, phy_name, mac_str):
               pat = r'(ethernet@' + node_addr + r'\s*\{[^}]*?)'
               m = re.search(pat, src, re.DOTALL)
               if m:
                   block = m.group(0)
-                  # 删掉旧的 status, phy-handle, mac-address
                   block = re.sub(r'status\s*=\s*".*?";', '', block)
                   block = re.sub(r'phy-handle\s*=\s*<.*?>;', '', block)
                   block = re.sub(r'mac-address\s*=\s*\[.*?\];', '', block)
-                  # 插入新的
                   inject = f'\n\t\t\tstatus = "okay";\n\t\t\tphy-handle = <&{phy_name}>;\n\t\t\tmac-address = {mac_str};\n'
                   return src.replace(m.group(0), block + inject)
               return src
 
+          # eth0 -> phy4, eth1 -> phy6, eth2 物理口因为只有两颗芯片，我们暂且强制复用它试试
           s = patch_eth(s, 'f1070000', 'phy4', '[0x34 0x04 0x9e 0x30 0x19 0x46]')
           s = patch_eth(s, 'f1030000', 'phy6', '[0x34 0x04 0x9e 0x30 0x19 0x47]')
-
-          # 禁用 eth2 (f1034000)，防止内核崩溃
-          def disable_eth(src, node_addr):
-              pat = r'(ethernet@' + node_addr + r'\s*\{[^}]*?)'
-              m = re.search(pat, src, re.DOTALL)
-              if m:
-                  block = m.group(0)
-                  block = re.sub(r'status\s*=\s*".*?";', '', block)
-                  block = re.sub(r'phy-handle\s*=\s*<.*?>;', '', block)
-                  return src.replace(m.group(0), block + '\n\t\t\tstatus = "disabled";\n')
-              return src
-
-          s = disable_eth(s, 'f1034000')
+          s = patch_eth(s, 'f1034000', 'phy6', '[0x34 0x04 0x9e 0x30 0x19 0x48]') # 复用 phy6 或 phy4
 
           open(p, 'w').write(s)
           print('patched:', p)
