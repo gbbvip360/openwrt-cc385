@@ -59,7 +59,7 @@ jobs:
       - name: Prepare kernel tree
         run: make target/linux/prepare V=s
 
-      - name: Patch DTS partition table
+      - name: Patch DTS partition table and Ethernet PHY
         run: |
           cat > /tmp/patch_dts.py <<'PYEOF'
           import glob, re
@@ -68,10 +68,16 @@ jobs:
           p = dts[0]
           s = open(p).read()
 
-          # 1) 删除官方默认分区节点
+          # ==========================================
+          # 1) 修改 model 名称
+          # ==========================================
+          s = re.sub(r'model\s*=\s*".*?";', 'model = "Mythware Classroom Cloud CC-001";', s, count=1)
+
+          # ==========================================
+          # 2) 删除官方默认分区节点，插入极域分区
+          # ==========================================
           s = re.sub(r'\n[ \t]*(?:mtd\d+|partition)@[0-9a-fA-F]+[ \t]*\{[^{}]*\};', '', s)
 
-          # 2) 新分区定义（极域布局，1GiB NAND）
           NEW = '''
           			partition@0 {
           				label = "u-boot";
@@ -130,7 +136,6 @@ jobs:
                           return j
               raise RuntimeError('no closing brace')
 
-          # 3) 优先插进 partitions 容器；没有容器就插到 &nfc 节点末尾
           pm = re.search(r'partitions[ \t]*\{', s)
           if pm:
               i = s.index('{', pm.start())
@@ -140,6 +145,56 @@ jobs:
               i = s.index('{', nm.start())
           pos = insert_before_closing(s, i)
           s = s[:pos] + '\n' + NEW + s[pos:]
+
+          # ==========================================
+          # 3) 修复网口 PHY 地址和 MAC 绑定
+          # ==========================================
+          # 在 mdio 节点尾部强制添加 phy4 和 phy6 的定义
+          phy_nodes = '''
+          			phy4: ethernet-phy@4 {
+          				reg = <4>;
+          			};
+          			phy6: ethernet-phy@6 {
+          				reg = <6>;
+          			};
+          '''
+          mdio_match = re.search(r'(mdio[^\{]*\{)', s)
+          if mdio_match:
+              mdio_idx = s.index('{', mdio_match.start())
+              mdio_end = insert_before_closing(s, mdio_idx)
+              s = s[:mdio_end] + phy_nodes + s[mdio_end:]
+
+          # 修改 eth0 (f1070000) 绑定 phy4 和 MAC
+          def patch_eth(src, node_addr, phy_name, mac_str):
+              pat = r'(ethernet@' + node_addr + r'\s*\{[^}]*?)'
+              m = re.search(pat, src, re.DOTALL)
+              if m:
+                  block = m.group(0)
+                  # 删掉旧的 status, phy-handle, mac-address
+                  block = re.sub(r'status\s*=\s*".*?";', '', block)
+                  block = re.sub(r'phy-handle\s*=\s*<.*?>;', '', block)
+                  block = re.sub(r'mac-address\s*=\s*\[.*?\];', '', block)
+                  # 插入新的
+                  inject = f'\n\t\t\tstatus = "okay";\n\t\t\tphy-handle = <&{phy_name}>;\n\t\t\tmac-address = {mac_str};\n'
+                  return src.replace(m.group(0), block + inject)
+              return src
+
+          s = patch_eth(s, 'f1070000', 'phy4', '[0x34 0x04 0x9e 0x30 0x19 0x46]')
+          s = patch_eth(s, 'f1030000', 'phy6', '[0x34 0x04 0x9e 0x30 0x19 0x47]')
+
+          # 禁用 eth2 (f1034000)，防止内核崩溃
+          def disable_eth(src, node_addr):
+              pat = r'(ethernet@' + node_addr + r'\s*\{[^}]*?)'
+              m = re.search(pat, src, re.DOTALL)
+              if m:
+                  block = m.group(0)
+                  block = re.sub(r'status\s*=\s*".*?";', '', block)
+                  block = re.sub(r'phy-handle\s*=\s*<.*?>;', '', block)
+                  return src.replace(m.group(0), block + '\n\t\t\tstatus = "disabled";\n')
+              return src
+
+          s = disable_eth(s, 'f1034000')
+
           open(p, 'w').write(s)
           print('patched:', p)
           PYEOF
