@@ -1,0 +1,211 @@
+name: Build ImmortalWrt for Armada 385
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "ImmortalWrt branch"
+        required: true
+        default: "openwrt-24.10"
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Maximize disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /etc/apt/sources.list.d/* /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install full build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev \
+            libncursesw5-dev libreadline-dev libssl-dev libtool lrzsz mkimage msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-pyelftools \
+            libpython3-dev qemu-utils rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone ImmortalWrt source
+        run: |
+          git clone --depth 1 -b "${{ inputs.branch }}" https://github.com/immortalwrt/immortalwrt.git openwrt
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare minimal & compatible config for Armada 385
+        run: |
+          cd openwrt
+          find . -type f -exec touch -d '2020-01-01 00:00:00' {} + 2>/dev/null || true
+          cat << 'EOF' > .config
+          CONFIG_TARGET_mvebu=y
+          CONFIG_TARGET_mvebu_cortexa9=y
+          CONFIG_TARGET_mvebu_cortexa9_DEVICE_marvell_a385-db-ap=y
+
+          # 基础中文网页后台与 SSH
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_openssh-server=y
+
+          # 存储挂载基础驱动（额外插件后续在后台或终端按需安装）
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          EOF
+          make defconfig
+          grep -E 'CONFIG_TARGET_mvebu_cortexa9_DEVICE|CONFIG_PACKAGE_(luci|luci-i18n-base-zh-cn|openssh-server|block-mount|kmod-usb-storage)' .config
+
+      - name: Prepare kernel tree
+        run: |
+          cd openwrt
+          make target/linux/prepare V=s
+
+      - name: Patch DTS partition table and Ethernet PHY
+        run: |
+          cat << 'PYEOF' > /tmp/patch_dts.py
+          import glob, re
+
+          dts_list = glob.glob(
+              'openwrt/build_dir/target-*/linux-mvebu_cortexa9/linux-*/arch/arm/boot/dts/**/armada-385-db-ap.dts',
+              recursive=True,
+          )
+          assert len(dts_list) == 1, f"Expected 1 dts, found: {dts_list}"
+          p = dts_list[0]
+          s = open(p, 'r', encoding='utf-8').read()
+
+          # 1) 修改 model 名称
+          s = re.sub(
+              r'model\s*=\s*".*?";',
+              'model = "Mythware Classroom Cloud CC-001";',
+              s,
+              count=1,
+          )
+
+          # 2) 清理原有分区子节点并写入不重叠的分区布局
+          s = re.sub(
+              r'\n[ \t]*(?:mtd\d+|partition)@[0-9a-fA-F]+[ \t]*\{[^{}]*\};',
+              '',
+              s,
+          )
+          NEW_PARTS = '''
+          \t\t\tpartition@0 { label = "u-boot"; reg = <0x00000000 0x00800000>; read-only; };
+          \t\t\tpartition@800000 { label = "env"; reg = <0x00800000 0x00080000>; };
+          \t\t\tpartition@880000 { label = "s_env"; reg = <0x00880000 0x00080000>; };
+          \t\t\tpartition@900000 { label = "devinfo"; reg = <0x00900000 0x00100000>; };
+          \t\t\tpartition@a00000 { label = "kernel1"; reg = <0x00a00000 0x00800000>; };
+          \t\t\tpartition@1200000 { label = "pri_rootfs"; reg = <0x01200000 0x1e700000>; };
+          \t\t\tpartition@1f900000 { label = "kernel2"; reg = <0x1f900000 0x00800000>; };
+          \t\t\tpartition@20100000 { label = "alt_rootfs"; reg = <0x20100000 0x1e700000>; };
+          \t\t\tpartition@3e800000 { label = "syscfg"; reg = <0x3e800000 0x01800000>; };
+          '''
+
+          def insert_before_closing(src, start_idx):
+              depth = 0
+              for j in range(start_idx, len(src)):
+                  if src[j] == '{':
+                      depth += 1
+                  elif src[j] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          return j
+              raise RuntimeError('no closing brace')
+
+          pm = re.search(r'partitions\s*\{', s)
+          if pm:
+              i = s.index('{', pm.start())
+          else:
+              nm = re.search(r'&nfc\s*\{', s)
+              assert nm, 'Neither partitions nor &nfc found in DTS'
+              i = s.index('{', nm.start())
+          pos = insert_before_closing(s, i)
+          s = s[:pos] + NEW_PARTS + s[pos:]
+
+          # 3) 在 MDIO 节点下声明 phy4 和 phy6
+          phy_nodes = '''
+          \t\t\tphy4: ethernet-phy@4 { reg = <4>; };
+          \t\t\tphy6: ethernet-phy@6 { reg = <6>; };
+          '''
+          mdio_match = re.search(r'(mdio[^{]*\{)', s)
+          if mdio_match:
+              mdio_idx = s.index('{', mdio_match.start())
+              mdio_end = insert_before_closing(s, mdio_idx)
+              s = s[:mdio_end] + phy_nodes + s[mdio_end:]
+
+          def patch_eth_with_phy(src, node_addr, phy_name, mac_str):
+              pat = r'(ethernet@' + node_addr + r'\s*\{[^}]*?)'
+              m = re.search(pat, src, re.DOTALL)
+              if not m:
+                  print(f'WARN: ethernet@{node_addr} not found')
+                  return src
+              block = m.group(0)
+              block = re.sub(r'\s*status\s*=\s*".*?";', '', block)
+              block = re.sub(r'\s*phy-handle\s*=\s*<.*?>;', '', block)
+              block = re.sub(r'\s*phy-mode\s*=\s*".*?";', '', block)
+              block = re.sub(r'\s*mac-address\s*=\s*\[.*?\];', '', block)
+              inject = (
+                  f'\n\t\t\tstatus = "okay";'
+                  f'\n\t\t\tphy-mode = "sgmii";'
+                  f'\n\t\t\tphy-handle = <&{phy_name}>;'
+                  f'\n\t\t\tmac-address = {mac_str};\n'
+              )
+              return src.replace(m.group(0), block + inject, 1)
+
+          def disable_eth(src, node_addr):
+              pat = r'(ethernet@' + node_addr + r'\s*\{[^}]*?)'
+              m = re.search(pat, src, re.DOTALL)
+              if not m:
+                  return src
+              block = m.group(0)
+              block = re.sub(r'\s*status\s*=\s*".*?";', '', block)
+              return src.replace(m.group(0), block + '\n\t\t\tstatus = "disabled";\n', 1)
+
+          s = disable_eth(s, 'f1070000')
+          s = patch_eth_with_phy(s, 'f1030000', 'phy6', '[0x34 0x04 0x9e 0x30 0x19 0x47]')
+          s = patch_eth_with_phy(s, 'f1034000', 'phy4', '[0x34 0x04 0x9e 0x30 0x19 0x48]')
+
+          open(p, 'w', encoding='utf-8').write(s)
+          print('Patched DTS successfully:', p)
+          PYEOF
+          python3 /tmp/patch_dts.py
+
+      - name: Verify DTB compiles
+        run: |
+          L=$(echo openwrt/build_dir/target-*/linux-mvebu_cortexa9/linux-*)
+          make -C "$L" ARCH=arm defconfig
+          make -C "$L" ARCH=arm marvell/armada-385-db-ap.dtb
+
+      - name: Download packages & build firmware
+        run: |
+          cd openwrt
+          make download -j8
+          find dl -size -1024c -exec rm -f {} \;
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect firmware artifacts
+        run: |
+          mkdir -p artifacts
+          find openwrt/bin/targets/mvebu/cortexa9 -maxdepth 3 -type f \
+            \( -name "*squashfs*" -o -name "*sysupgrade*" -o -name "*manifest*" \) \
+            -exec cp -v {} artifacts/ \;
+          ls -lh artifacts/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-mvebu-cortexa9-firmware
+          path: artifacts/*
+          if-no-files-found: error
